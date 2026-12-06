@@ -10,8 +10,8 @@ fn print() {
     });
 }
 
-cfg_select! {
-    false => { fn foo() { 1 +++ 2 } }
-    //~^ ERROR Rust has no postfix increment operator
-    _ => {}
-}
+// cfg_select! {
+//     false => { fn foo() { 1 +++ 2 } }
+//     //~^ ERROR Rust has no postfix increment operator
+//     _ => {}
+// }

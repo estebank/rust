@@ -65,6 +65,7 @@ macro_rules! ast_fragments {
         pub enum AstFragment {
             OptExpr(Option<Box<ast::Expr>>),
             MethodReceiverExpr(Box<ast::Expr>),
+            Items(SmallVec<[Box<ast::Item>; 1]>),
             $($Kind($AstTy),)*
         }
 
@@ -73,6 +74,7 @@ macro_rules! ast_fragments {
         pub enum AstFragmentKind {
             OptExpr,
             MethodReceiverExpr,
+            Items,
             $($Kind,)*
         }
 
@@ -81,25 +83,27 @@ macro_rules! ast_fragments {
                 match self {
                     AstFragmentKind::OptExpr => "expression",
                     AstFragmentKind::MethodReceiverExpr => "expression",
+                    AstFragmentKind::Items => "item",
                     $(AstFragmentKind::$Kind => $kind_name,)*
                 }
             }
 
-            fn make_from(self, result: Box<dyn MacResult + '_>) -> Option<Result<AstFragment, AstFragment>> {
+            fn make_from(self, result: Box<dyn MacResult + '_>) -> Option<AstFragment> {
                 match self {
                     AstFragmentKind::OptExpr => match result.make_expr() {
-                        Some(Ok(e)) => Some(Ok(AstFragment::OptExpr(Some(e)))),
-                        Some(Err(e)) => Some(Err(AstFragment::OptExpr(Some(e)))),
+                        Some(e) => Some(AstFragment::OptExpr(Some(e))),
                         None => None,
                     },
                     AstFragmentKind::MethodReceiverExpr => match result.make_expr() {
-                        Some(Ok(e)) => Some(Ok(AstFragment::MethodReceiverExpr(e))),
-                        Some(Err(e)) => Some(Err(AstFragment::MethodReceiverExpr(e))),
+                        Some(e) => Some(AstFragment::MethodReceiverExpr(e)),
+                        _ => None,
+                    },
+                    AstFragmentKind::Items => match result.make_items() {
+                        Some(Ok(e)) => Some(AstFragment::Items(e)),
                         _ => None,
                     },
                     $(AstFragmentKind::$Kind => match result.$make_ast() {
-                        Some(Ok(e)) => Some(Ok(AstFragment::$Kind(e))),
-                        Some(Err(e)) => Some(Err(AstFragment::$Kind(e))),
+                        Some(e) => Some(AstFragment::$Kind(e)),
                         _ => None,
                     },)*
                 }
@@ -116,6 +120,9 @@ macro_rules! ast_fragments {
                         ${ignore($flat_map_ast_elt)}
                         placeholder(AstFragmentKind::$Kind, *id, None).$make_ast()
                     })),)?)*
+                    AstFragment::Items(ast) => ast.extend(placeholders.iter().flat_map(|id| {
+                        placeholder(AstFragmentKind::Items, *id, None).make_items()
+                    })),
                     _ => panic!("unexpected AST fragment kind")
                 }
             }
@@ -141,6 +148,13 @@ macro_rules! ast_fragments {
                 }
             })*
 
+            pub fn make_items(self) -> SmallVec<[Box<ast::Item>; 1]> {
+                match self {
+                    AstFragment::Items(ast) => ast,
+                    _ => panic!("AstFragment::Items called on the wrong kind of fragment"),
+                }
+            }
+
             fn make_ast<T: InvocationCollectorNode>(self) -> T::OutputTy {
                 T::fragment_to_output(self)
             }
@@ -154,6 +168,9 @@ macro_rules! ast_fragments {
                     }
                     AstFragment::MethodReceiverExpr(expr) => vis.visit_method_receiver_expr(expr),
                     $($(AstFragment::$Kind(ast) => vis.$visit_ast(ast),)?)*
+                    AstFragment::Items(ast) => {
+                        ast.flat_map_in_place(|ast| vis.flat_map_item(ast))
+                    }
                     $($(AstFragment::$Kind(ast) =>
                         ast.flat_map_in_place(|ast| vis.$flat_map_ast_elt(ast, $($args)*)),)?)*
                 }
@@ -164,6 +181,7 @@ macro_rules! ast_fragments {
                     AstFragment::OptExpr(Some(expr)) => try_visit!(visitor.visit_expr(expr)),
                     AstFragment::OptExpr(None) => {}
                     AstFragment::MethodReceiverExpr(expr) => try_visit!(visitor.visit_method_receiver_expr(expr)),
+                    AstFragment::Items(ast) => walk_list!(visitor, visit_item, &ast[..]),
                     $($(AstFragment::$Kind(ast) => try_visit!(visitor.$visit_ast(ast)),)?)*
                     $($(AstFragment::$Kind(ast) => walk_list!(visitor, $visit_ast_elt, &ast[..], $($args)*),)?)*
                 }
@@ -174,10 +192,16 @@ macro_rules! ast_fragments {
         impl<'a, 'b> MacResult for crate::mbe::macro_rules::ParserAnyMacro<'a, 'b> {
             $(fn $make_ast(
                 self: Box<crate::mbe::macro_rules::ParserAnyMacro<'a, 'b>>,
-            ) -> Option<Result<$AstTy, $AstTy>> {
-                let mapper = |node: AstFragment| node.$make_ast();
-                Some(self.make(AstFragmentKind::$Kind).map(mapper).map_err(mapper))
-            })*
+            ) -> Option<$AstTy> {
+                Some(self.make(AstFragmentKind::$Kind).$make_ast())
+            })?
+
+            fn make_items(
+                self: Box<crate::mbe::macro_rules::ParserAnyMacro<'a, 'b>>,
+            ) -> Option<Result<SmallVec<[Box<ast::Item>; 1]>, ()>> {
+                Some(Ok(self.make(AstFragmentKind::Items).make_items()))
+            }
+
         }
     }
 }
@@ -202,11 +226,6 @@ ast_fragments! {
         "statement";
         many fn flat_map_stmt; fn visit_stmt();
         fn make_stmts;
-    }
-    Items(SmallVec<[Box<ast::Item>; 1]>) {
-        "item";
-        many fn flat_map_item; fn visit_item();
-        fn make_items;
     }
     TraitItems(SmallVec<[Box<ast::AssocItem>; 1]>) {
         "trait item";
@@ -282,12 +301,7 @@ pub enum SupportsMacroExpansion {
 
 impl AstFragmentKind {
     pub(crate) fn dummy(self, span: Span, guar: ErrorGuaranteed) -> AstFragment {
-        match self
-            .make_from(DummyResult::any(span, guar))
-            .expect("couldn't create a dummy AST fragment")
-        {
-            Ok(fragment) | Err(fragment) => fragment,
-        }
+        self.make_from(DummyResult::any(span, guar)).expect("couldn't create a dummy AST fragment")
     }
 
     pub fn supports_macro_expansion(self) -> SupportsMacroExpansion {
@@ -769,15 +783,23 @@ impl<'a, 'b> MacroExpander<'a, 'b> {
                             });
                         }
                     };
-                    if let Some(fragment) = fragment_kind.make_from(tok_result) {
-                        if fragment.is_err() {
-                            // Do not emit resolve errors as the failed but recovered macro
-                            // expansion might have otherwise introduced the missing item.
-                            self.cx
-                                .resolver
-                                .mark_scope_with_compile_error(invoc.expansion_data.lint_node_id);
+                    let fragment_opt = if let AstFragmentKind::Items = fragment_kind {
+                        match tok_result.make_items() {
+                            Some(Ok(e)) => Some(AstFragment::Items(e)),
+                            Some(Err(())) => {
+                                // Do not emit resolve errors as the failed but recovered macro
+                                // expansion might have otherwise introduced the missing item.
+                                self.cx.resolver.mark_scope_with_compile_error(
+                                    invoc.expansion_data.lint_node_id,
+                                );
+                                None
+                            }
+                            _ => None,
                         }
-                        let (Ok(fragment) | Err(fragment)) = fragment;
+                    } else {
+                        fragment_kind.make_from(tok_result)
+                    };
+                    if let Some(fragment) = fragment_opt {
                         if macro_stats {
                             update_bang_macro_stats(self.cx, fragment_kind, span, mac, &fragment);
                         }

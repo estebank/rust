@@ -140,16 +140,13 @@ pub(crate) fn expand_include<'cx>(
         span: Span,
     }
     impl<'a> MacResult for ExpandInclude<'a> {
-        fn make_expr(
-            self: Box<ExpandInclude<'a>>,
-        ) -> Option<Result<Box<ast::Expr>, Box<ast::Expr>>> {
+        fn make_expr(self: Box<ExpandInclude<'a>>) -> Option<Box<ast::Expr>> {
             let mut p = unwrap_or_emit_fatal(new_parser_from_file(
                 self.psess,
                 &self.path,
                 StripTokens::Nothing,
                 Some(self.span),
             ));
-            // FIXME: can change this to result `Ok(Err(_))`?
             let expr = parse_expr(&mut p).ok()?;
             if p.token != token::Eof {
                 p.psess.buffer_lint(
@@ -159,12 +156,12 @@ pub(crate) fn expand_include<'cx>(
                     diagnostics::IncompleteInclude,
                 );
             }
-            Some(Ok(expr))
+            Some(expr)
         }
 
         fn make_items(
             self: Box<ExpandInclude<'a>>,
-        ) -> Option<Result<SmallVec<[Box<ast::Item>; 1]>, SmallVec<[Box<ast::Item>; 1]>>> {
+        ) -> Option<Result<SmallVec<[Box<ast::Item>; 1]>, ()>> {
             let mut p = unwrap_or_emit_fatal(new_parser_from_file(
                 self.psess,
                 &self.path,
@@ -193,7 +190,7 @@ pub(crate) fn expand_include<'cx>(
                     }
                 }
             }
-            Some(if had_err { Err(ret) } else { Ok(ret) })
+            Some(if had_err { Err(()) } else { Ok(ret) })
         }
     }
 

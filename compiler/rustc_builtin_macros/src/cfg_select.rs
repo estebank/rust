@@ -33,26 +33,12 @@ fn tts_to_mac_result<'cx, 'sess>(
 }
 
 macro_rules! forward_to_parser_any_macro {
-    ($method_name:ident, $ret_ty:ty, $other:expr, $selected:expr) => {
-        fn $method_name(self: Box<Self>) -> Option<Result<$ret_ty, $ret_ty>> {
-            let CfgSelectResult { ecx, site_span, selected_tts, selected_span, cfg_entry, .. } =
-                *self;
-
-            for (cfg_entry, tts, span) in self.other_branches.into_iter_tts() {
-                let result = tts_to_mac_result(ecx, site_span, tts, span).$method_name();
-                $other(&mut *ecx, cfg_entry, span, result);
-            }
-
-            tts_to_mac_result(ecx, site_span, selected_tts, selected_span)
-                .$method_name()
-                .map(|elements| $selected(&mut *ecx, cfg_entry, elements))
-        }
-    };
-
     ($method_name:ident, $ret_ty:ty) => {
-        forward_to_parser_any_macro!($method_name, $ret_ty, |_, _, _, _| {}, |_, _, elements| {
-            elements
-        });
+        fn $method_name(self: Box<Self>) -> Option<$ret_ty> {
+            let CfgSelectResult { ecx, site_span, selected_tts, selected_span, .. } = *self;
+
+            tts_to_mac_result(ecx, site_span, selected_tts, selected_span).$method_name()
+        }
     };
 }
 
@@ -71,39 +57,44 @@ fn mk_attr(g: &AttrIdGenerator, cfg_entry: CfgEntry) -> ast::Attribute {
 impl<'cx, 'sess> MacResult for CfgSelectResult<'cx, 'sess> {
     forward_to_parser_any_macro!(make_expr, Box<Expr>);
     forward_to_parser_any_macro!(make_stmts, SmallVec<[ast::Stmt; 1]>);
-    forward_to_parser_any_macro!(
-        make_items,
-        SmallVec<[Box<ast::Item>; 1]>,
-        |ecx: &mut ExtCtxt<'_>,
-         cfg_entry: CfgEntry,
-         _span: Span,
-         items: Option<Result<SmallVec<[Box<ast::Item>; 1]>, SmallVec<[Box<ast::Item>; 1]>>>| if let Some(Ok(items)) = items {
-            // Register item names that were not selected for error reporting. We do this
-            // for `#[cfg]` too.
-            for item in items {
-                for name in item.declared_idents() {
-                    ecx.resolver.append_stripped_cfg_item(
-                        ecx.current_expansion.lint_node_id,
-                        name,
-                        cfg_entry.clone(),
-                        cfg_entry.span(),
-                    );
+
+    fn make_items(self: Box<Self>) -> Option<Result<SmallVec<[Box<ast::Item>; 1]>, ()>> {
+        let CfgSelectResult { ecx, site_span, selected_tts, selected_span, cfg_entry, .. } = *self;
+
+        for (cfg_entry, tts, span) in self.other_branches.into_iter_tts() {
+            if let Some(Ok(items)) = tts_to_mac_result(ecx, site_span, tts, span).make_items() {
+                // Register item names that were not selected for error reporting. We do this
+                // for `#[cfg]` too.
+                for item in items {
+                    for name in item.declared_idents() {
+                        ecx.resolver.append_stripped_cfg_item(
+                            ecx.current_expansion.lint_node_id,
+                            name,
+                            cfg_entry.clone(),
+                            cfg_entry.span(),
+                        );
+                    }
                 }
             }
-        },
-        |ecx: &mut ExtCtxt<'_>, cfg_entry: CfgEntry, items: Result<SmallVec<[Box<ast::Item>; 1]>, SmallVec<[Box<ast::Item>; 1]>>| {
-            let items = match items {
-                Ok(items) | Err(items) => items,
-            };
-            Ok(items
-                .into_iter()
-                .map(|mut item| {
-                    item.attrs.push(mk_attr(&ecx.sess.psess.attr_id_generator, cfg_entry.clone()));
-                    item
-                })
-                .collect())
         }
-    );
+
+        tts_to_mac_result(ecx, site_span, selected_tts, selected_span).make_items().map(
+            |elements| {
+                elements.map(|elements| {
+                    elements
+                        .into_iter()
+                        .map(|mut item| {
+                            item.attrs.push(mk_attr(
+                                &ecx.sess.psess.attr_id_generator,
+                                cfg_entry.clone(),
+                            ));
+                            item
+                        })
+                        .collect()
+                })
+            },
+        )
+    }
 
     forward_to_parser_any_macro!(make_impl_items, SmallVec<[Box<ast::AssocItem>; 1]>);
     forward_to_parser_any_macro!(make_trait_impl_items, SmallVec<[Box<ast::AssocItem>; 1]>);
